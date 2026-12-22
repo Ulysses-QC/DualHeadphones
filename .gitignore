@@ -1,0 +1,5 @@
+*
+!/.gitignore
+!/AudioSwitch.cs
+!/build.cmd
+!/README.md
