@@ -1,31 +1,48 @@
 # DualHeadphones
 
-Play Windows audio on two headsets at once. Choose separate outputs, keep one on its normal Windows audio path, and send a stereo mix to the other over WASAPI loopback. No virtual audio driver is required. The interface is in Simplified Chinese.
+**English** · [简体中文](./README.zh-CN.md)
 
-## 快速开始
+Play Windows audio on two headsets at once without installing a virtual audio driver. One headset keeps its normal Windows playback path. DualHeadphones uses WASAPI loopback to send the other headset a stereo mix that includes center-channel dialogue and surround sound.
 
-1. 在 Windows 11 中连接两副耳机。蓝牙耳机请选择立体声播放设备，避开免提通话模式。
-2. 从 **Code → Download ZIP** 下载项目，解压到可写目录。双击 `build.cmd`，用 Windows 自带的 .NET Framework C# 编译器生成图标和 `AudioSwitch.exe`。
-3. 运行 `AudioSwitch.exe`，分别选择 **A** 和 **B**，点击「开启双耳机」。播放器应跟随系统默认输出。
-4. 以后可以用 `AudioSwitch.exe /dual` 直接使用上次的组合。如果设备离线，程序会等你重新选择，不会改用其他音箱。
-5. 最小化后继续转播。关闭窗口保留直出设备。要更换耳机，请点击「停止并更换设备」。
+The app uses Simplified Chinese. This guide includes the labels you’ll see on screen.
 
-## 输出设置
+## Quick start
 
-默认由 A 直出，B 接收副本。例如，想用无线游戏耳机保留多声道输入，同时让蓝牙耳机听到电影对白，可以把游戏耳机的 Game 通道选为 A，把蓝牙立体声选为 B。
+1. Connect both headsets to Windows 11. If a Bluetooth headset offers several outputs, choose stereo. The app rejects outputs it recognizes as hands-free calling devices.
+2. On the repository home page, select **Code → Download ZIP**. Extract the archive to a writable folder. Double-click `build.cmd` to generate the icon and build `AudioSwitch.exe` with the .NET Framework C# compiler included with Windows.
+3. Run `AudioSwitch.exe` and choose different playback devices for **A** and **B**. Select **刷新设备** (Refresh devices) if a headset you just connected is missing.
+4. Set your player to use the Windows default output. Select **开启双耳机** (Start dual playback). Minimize the window to keep both headsets playing. Closing it stops mirroring and leaves the direct output selected.
 
-- **优先直出设备**：需要保留原播放路径的设备即使被选在 B，也会优先直出。它不在当前组合中时，仍由 A 直出。
-- **备用输出**：可指定音箱等设备，方便一键切回。切换时仅修改系统默认播放角色，不主动更改通信设备。
-- **副设备音量**：按设备分别记忆。新副设备首次启动上限为 25%，以后使用当前音量和已记录音量中较低的一项。滑块调节 Windows 设备音量，也会影响使用该设备的其他应用。
+Run `AudioSwitch.exe /dual` to reuse the last pair that worked. If either device is offline, the app waits for you to choose a new pair so audio won’t unexpectedly play through speakers.
 
-## 格式与码率
+## Choose the direct output and switch devices
 
-每个设备下方显示 Windows 共享模式设备格式和标称码率。以 48 kHz、16 位、双声道 PCM 为例，标称码率为 1,536 kb/s。软件转播速率按每秒实际提交的 Float32 帧数计算，包含静音帧。两者都不代表蓝牙或专用接收器在无线链路上的压缩码率。
+By default, **A plays directly** (直出) and **B receives the mirrored audio** (转播). For example, when watching a movie together, choose a wireless gaming headset’s Game output for A and a Bluetooth headset’s stereo output for B.
 
-主设备保留原始播放路径。副设备接收包含中置对白和环绕声的混音。蓝牙耳机的声音可能比另一副耳机稍晚。独占、受保护或指定了其他输出设备的应用可能无法转播。系统默认输出切换使用非公开的 Windows PolicyConfig 接口。
+| Goal | What to select |
+| --- | --- |
+| Keep one headset on the direct path | Open **输出设置** (Output settings), choose **优先直出设备** (Preferred direct output), then select **保存** (Save). The preferred device plays directly even in slot B. If it’s outside the pair, A plays directly. |
+| Change headsets or output settings | Select **停止并更换设备** (Stop and change devices), make your changes, then restart dual playback. |
+| Use only the direct headset | Select **仅 A** (A only) or **仅 B** (B only). The app switches to the direct output and exits. |
+| Switch back to speakers | In **输出设置**, choose your speakers under **备用输出** (Alternate output) and save. Select **备用输出** in the main window to switch back and exit. |
 
-## 本地设置与隐私
+## Volume on the mirrored device
 
-设备选择和音量保存在程序目录下的 `AudioSwitch.settings`。首次运行时，程序会尝试从同目录的 `AudioSwitch.devices` 和 `AudioSwitch.volume` 导入已有设置。这些文件仅供本机使用，请勿上传。
+DualHeadphones remembers each mirrored device’s volume separately. On first use, the starting volume is capped at **25%**. On later starts, the app uses the lower of the current and saved levels. The slider changes the Windows volume for that device, which also affects other apps playing through it.
 
-程序在内存中转播音频，不保存或上传音频。
+## Audio format and bitrate
+
+- **Device format** shows the Windows shared-mode sample rate, bit depth, channel count and nominal bitrate. For example, 48 kHz, 16-bit stereo PCM runs at 1,536 kb/s.
+- **软件转播** (Software mirroring) shows the actual rate of Float32 audio data submitted each second, including silent frames.
+
+Neither reading reveals the wireless codec or actual over-the-air bitrate of a Bluetooth headset or proprietary wireless receiver.
+
+## Playback limitations
+
+Bluetooth audio may arrive slightly later. Exclusive-mode playback, protected audio and apps pinned to a different output may bypass mirroring. DualHeadphones uses the undocumented Windows `PolicyConfig` interface to switch the default playback device and leaves the default communications device unchanged.
+
+## Local settings and privacy
+
+The app saves device choices and volume levels in `AudioSwitch.settings` beside the executable. On first launch, it tries to import existing settings from `AudioSwitch.devices` and `AudioSwitch.volume` in the same folder. Keep these files private.
+
+Audio stays in memory. The app never records it to disk or uploads it.
