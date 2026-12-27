@@ -1047,7 +1047,7 @@ partial class AudioPanel : Form
     {
         AutoScaleMode = AutoScaleMode.None;
         Font = new Font("Microsoft YaHei UI", 9);
-        Text = "双耳机  ·  Audio Switch 3";
+        Text = "双耳机  ·  DualHeadphones";
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
