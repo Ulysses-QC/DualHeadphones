@@ -4,8 +4,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 
-// Build with .NET Framework csc.exe /r:System.Drawing.dll MakeIcon.cs.
-// Run from a scratch directory to generate DualHeadphones.ico.
+// build.cmd generates the DualHeadphones icon before compiling AudioSwitch.
 static class MakeIcon
 {
     static readonly int[] sizes = {16,20,24,32,40,48,64,96,128,256};
