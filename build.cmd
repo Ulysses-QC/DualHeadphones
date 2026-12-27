@@ -10,7 +10,7 @@ if not exist "%CSC%" (
 "%CSC%" /nologo /codepage:65001 /optimize+ /out:MakeIcon.exe MakeIcon.cs || goto fail
 .\MakeIcon.exe || goto fail
 "%CSC%" /nologo /codepage:65001 /optimize+ /target:winexe /win32icon:DualHeadphones.ico /out:AudioSwitch.exe AudioSwitch.cs || goto fail
-echo Built AudioSwitch.exe
+echo DualHeadphones is ready. Run AudioSwitch.exe to choose your outputs.
 popd
 exit /b 0
 :fail
