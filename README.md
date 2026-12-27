@@ -1,4 +1,4 @@
-# DualHeadphones 3.0
+# DualHeadphones
 
 Play Windows audio on two headsets at once. Choose separate outputs, keep one on its normal Windows audio path, and send a stereo mix to the other over WASAPI loopback. No virtual audio driver is required. The interface is in Simplified Chinese.
 
@@ -8,7 +8,7 @@ Play Windows audio on two headsets at once. Choose separate outputs, keep one on
 2. 从 **Code → Download ZIP** 下载项目，解压到可写目录。双击 `build.cmd`，用 Windows 自带的 .NET Framework C# 编译器生成图标和 `AudioSwitch.exe`。
 3. 运行 `AudioSwitch.exe`，分别选择 **A** 和 **B**，点击「开启双耳机」。播放器应跟随系统默认输出。
 4. 以后可以用 `AudioSwitch.exe /dual` 直接使用上次的组合。如果设备离线，程序会等你重新选择，不会改用其他音箱。
-5. 最小化后继续转播；关闭窗口保留直出设备。要更换耳机，请点击「停止并更换设备」。
+5. 最小化后继续转播。关闭窗口保留直出设备。要更换耳机，请点击「停止并更换设备」。
 
 ## 输出设置
 
@@ -22,8 +22,10 @@ Play Windows audio on two headsets at once. Choose separate outputs, keep one on
 
 每个设备下方显示 Windows 共享模式设备格式和标称码率。以 48 kHz、16 位、双声道 PCM 为例，标称码率为 1,536 kb/s。软件转播速率按每秒实际提交的 Float32 帧数计算，包含静音帧。两者都不代表蓝牙或专用接收器在无线链路上的压缩码率。
 
-主设备保留原始播放路径。副设备接收包含中置对白和环绕声的混音。v3 移除了延迟补偿，蓝牙耳机仍可能比另一副耳机慢。独占、受保护或指定了其他输出设备的应用可能无法转播。系统默认输出切换使用非公开的 Windows PolicyConfig 接口。
+主设备保留原始播放路径。副设备接收包含中置对白和环绕声的混音。蓝牙耳机的声音可能比另一副耳机稍晚。独占、受保护或指定了其他输出设备的应用可能无法转播。系统默认输出切换使用非公开的 Windows PolicyConfig 接口。
 
-## 升级与本地数据
+## 本地设置与隐私
 
-旧版用户请先退出程序，在原目录更新源码并重新构建。首次启动会尝试导入 `AudioSwitch.devices` 中的设备选择，以及 `AudioSwitch.volume` 中原副设备的音量。新版设置保存在 `AudioSwitch.settings`。这些文件包含本机配置，请勿上传。程序在内存中转播音频，不保存或上传音频。
+设备选择和音量保存在程序目录下的 `AudioSwitch.settings`。首次运行时，程序会尝试从同目录的 `AudioSwitch.devices` 和 `AudioSwitch.volume` 导入已有设置。这些文件仅供本机使用，请勿上传。
+
+程序在内存中转播音频，不保存或上传音频。
