@@ -1,5 +1,6 @@
 *
 !/.gitignore
 !/AudioSwitch.cs
+!/MakeIcon.cs
 !/build.cmd
 !/README.md
