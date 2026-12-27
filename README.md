@@ -1,21 +1,29 @@
-# DualHeadphones
+# DualHeadphones 3.0
 
-Play Windows audio on two headsets at once with WASAPI loopback. The primary device keeps its original playback path. The secondary device receives a stereo mix including centre and surround channels. The interface is in Simplified Chinese.
+Play Windows audio on two headsets at once. Choose separate outputs, keep one on its normal Windows audio path, and send a stereo mix to the other over WASAPI loopback. No virtual audio driver is required. The interface is in Simplified Chinese.
 
 ## 快速开始
 
-1. 在 Windows 11 上连接两副耳机，确认副耳机使用立体声模式。
-2. 将源码放入可写目录，运行 `build.cmd`。构建使用 Windows 自带的 .NET Framework C# 编译器，无需下载第三方依赖。
-3. 运行 `AudioSwitch.exe`，在「设备设置」中选择主耳机、副耳机和可选的备用输出（如光纤音箱）。
-4. 点击「双耳机」。让播放器跟随系统默认输出。下次可用 `AudioSwitch.exe /dual` 直接启动。
-5. 最小化可继续转播。关闭窗口保留主耳机，也可选择「备用输出」切换并退出。
+1. 在 Windows 11 中连接两副耳机。蓝牙耳机请选择立体声播放设备，避开免提通话模式。
+2. 从 **Code → Download ZIP** 下载项目，解压到可写目录。双击 `build.cmd`，用 Windows 自带的 .NET Framework C# 编译器生成图标和 `AudioSwitch.exe`。
+3. 运行 `AudioSwitch.exe`，分别选择 **A** 和 **B**，点击「开启双耳机」。播放器应跟随系统默认输出。
+4. 以后可以用 `AudioSwitch.exe /dual` 直接使用上次的组合。如果设备离线，程序会等你重新选择，不会改用其他音箱。
+5. 最小化后继续转播；关闭窗口保留直出设备。要更换耳机，请点击「停止并更换设备」。
 
-## 音量与延迟
+## 输出设置
 
-- 首次启动时，副耳机音量上限设为 25%。以后取当前音量和上次记录中较低的一项。滑块调整的是副耳机的 Windows 设备音量，影响使用该设备的其他程序。
-- 默认模式下，蓝牙副耳机可能稍晚。启动前勾选「同步优先」可改由副耳机直出，再给主耳机增加 0 到 300 毫秒的延迟。这种模式下主耳机接收立体声副本。
-- 独占播放、受保护音频、固定到其他设备的应用可能无法转播。默认设备切换使用非公开的 Windows PolicyConfig 接口，兼容性可能随系统版本变化。
+默认由 A 直出，B 接收副本。例如，想用无线游戏耳机保留多声道输入，同时让蓝牙耳机听到电影对白，可以把游戏耳机的 Game 通道选为 A，把蓝牙立体声选为 B。
 
-## 本地数据
+- **优先直出设备**：需要保留原播放路径的设备即使被选在 B，也会优先直出。它不在当前组合中时，仍由 A 直出。
+- **备用输出**：可指定音箱等设备，方便一键切回。切换时仅修改系统默认播放角色，不主动更改通信设备。
+- **副设备音量**：按设备分别记忆。新副设备首次启动上限为 25%，以后使用当前音量和已记录音量中较低的一项。滑块调节 Windows 设备音量，也会影响使用该设备的其他应用。
 
-程序会在同目录保存设备选择（`AudioSwitch.devices`）和音量（`AudioSwitch.volume`）。这两个文件只供本机使用，请勿公开。删除它们可重置配置。音频在内存中处理，不写入音频文件，也不上传。
+## 格式与码率
+
+每个设备下方显示 Windows 共享模式设备格式和标称码率。以 48 kHz、16 位、双声道 PCM 为例，标称码率为 1,536 kb/s。软件转播速率按每秒实际提交的 Float32 帧数计算，包含静音帧。两者都不代表蓝牙或专用接收器在无线链路上的压缩码率。
+
+主设备保留原始播放路径。副设备接收包含中置对白和环绕声的混音。v3 移除了延迟补偿，蓝牙耳机仍可能比另一副耳机慢。独占、受保护或指定了其他输出设备的应用可能无法转播。系统默认输出切换使用非公开的 Windows PolicyConfig 接口。
+
+## 升级与本地数据
+
+旧版用户请先退出程序，在原目录更新源码并重新构建。首次启动会尝试导入 `AudioSwitch.devices` 中的设备选择，以及 `AudioSwitch.volume` 中原副设备的音量。新版设置保存在 `AudioSwitch.settings`。这些文件包含本机配置，请勿上传。程序在内存中转播音频，不保存或上传音频。

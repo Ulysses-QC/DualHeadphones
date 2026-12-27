@@ -1,14 +1,20 @@
 using System;
 using System.Threading;
+using System.IO;
+using System.Globalization;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Drawing;
 using System.Windows.Forms;
 using System.Collections.Generic;
-using Microsoft.Win32;
 using System.Diagnostics;
 using System.Linq;
-using System.IO;
+using System.Text.RegularExpressions;
 
+[assembly: AssemblyVersion("3.0.0.0")]
+[assembly: AssemblyFileVersion("3.0.0.0")]
+[assembly: AssemblyProduct("DualHeadphones")]
+[assembly: AssemblyTitle("双耳机 • DualHeadphones")]
 [ComImport, Guid("a95664d2-9614-4f35-a746-de8db63617e6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 interface Devices
 {
@@ -28,7 +34,7 @@ interface Items
 interface Endpoint
 {
     void Activate(ref Guid iid, int cls, IntPtr param, [MarshalAs(UnmanagedType.IUnknown)] out object o);
-    void Store(int mode, out IntPtr store);
+    void Store(int mode, out IStore store);
     void Id([MarshalAs(UnmanagedType.LPWStr)] out string id);
     void State(out int s);
 }
@@ -81,8 +87,133 @@ interface Render
     void Release(int n, int flags);
 }
 
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+struct Key
+{
+    public Guid fmt;
+    public uint pid;
+    public Key(string f, uint id)
+    {
+        fmt = new Guid(f);
+        pid = id;
+    }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+struct Blob
+{
+    public uint count;
+    public IntPtr ptr;
+}
+
+[StructLayout(LayoutKind.Explicit)]
+struct Variant
+{
+    [FieldOffset(0)]
+    public ushort type;
+    [FieldOffset(8)]
+    public Blob bytes;
+    [FieldOffset(8)]
+    public IntPtr str;
+}
+
+[ComImport, Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IStore
+{
+    void Count(out int n);
+    void KeyAt(int i, out Key k);
+    void GetValue(ref Key k, out Variant v);
+}
+
+sealed class AudioFormat
+{
+    public int hz, bits, ch, valid, kind, bytes;
+    public static AudioFormat Read(IntPtr p, int len)
+    {
+        if (len < 16 || p == IntPtr.Zero)
+            return null;
+        var f = new AudioFormat();
+        f.kind = (ushort)Marshal.ReadInt16(p, 0);
+        f.ch = (ushort)Marshal.ReadInt16(p, 2);
+        f.hz = Marshal.ReadInt32(p, 4);
+        f.bytes = Marshal.ReadInt32(p, 8);
+        f.bits = (ushort)Marshal.ReadInt16(p, 14);
+        f.valid = f.bits;
+        if (f.kind == 65534 && len >= 40 && Marshal.ReadInt16(p, 16) >= 22)
+        {
+            f.kind = Marshal.ReadInt32(p, 24);
+            int v = Marshal.ReadInt16(p, 18);
+            if (v > 0 && v <= f.bits)
+                f.valid = v;
+        }
+
+        if (f.ch < 1 || f.hz <= 0 || f.bytes <= 0)
+            return null;
+        return f;
+    }
+
+    public string Line
+    {
+        get
+        {
+            string fmt = kind == 1 ? "PCM" : kind == 3 ? "Float" : "格式 0x" + kind.ToString("X");
+            string size = valid == bits ? bits.ToString() : valid + "/" + bits;
+            return String.Format(CultureInfo.InvariantCulture, "{0:0.###} kHz   ·   {1} bit {2}   ·   {3} 声道   ·   {4:#,0.###} kb/s", hz / 1000.0, size, fmt, ch, bytes * .008);
+        }
+    }
+}
+
 class Device
 {
+    [DllImport("ole32.dll")]
+    static extern int PropVariantClear(ref Variant v);
+    public AudioFormat format;
+    public string Caption
+    {
+        get
+        {
+            return format == null ? "Windows 未提供共享设备格式" : format.Line;
+        }
+    }
+
+    public bool Call
+    {
+        get
+        {
+            return Regex.IsMatch(name, @"hands.free|AG Audio|免提|通话", RegexOptions.IgnoreCase);
+        }
+    }
+
+    static string TextProp(IStore st, string fmt, uint pid)
+    {
+        var key = new Key(fmt, pid);
+        Variant v;
+        st.GetValue(ref key, out v);
+        try
+        {
+            return v.type == 31 ? Marshal.PtrToStringUni(v.str) : null;
+        }
+        finally
+        {
+            PropVariantClear(ref v);
+        }
+    }
+
+    static AudioFormat ReadFmt(IStore st)
+    {
+        var key = new Key("f19f064d-082c-4e27-bc73-6882a1bb8e4c", 0);
+        Variant v;
+        st.GetValue(ref key, out v);
+        try
+        {
+            return v.type == 65 ? AudioFormat.Read(v.bytes.ptr, (int)v.bytes.count) : null;
+        }
+        finally
+        {
+            PropVariantClear(ref v);
+        }
+    }
+
     public string id, name;
     public override string ToString()
     {
@@ -92,13 +223,23 @@ class Device
     public Device(Endpoint ep)
     {
         ep.Id(out id);
-        using (var k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\" + id.Substring(id.LastIndexOf('{')) + @"\Properties"))
+        IStore props = null;
+        try
         {
-            if (k != null)
-                name = Convert.ToString(k.GetValue("{a45c254e-df1c-4efd-8020-67d146a850e0},2")) + " · " + Convert.ToString(k.GetValue("{b3f8fa53-0004-438e-9003-51a46e139bfc},6"));
-            else
-                name = id;
+            ep.Store(0, out props);
+            name = TextProp(props, "a45c254e-df1c-4efd-8020-67d146a850e0", 14);
+            format = ReadFmt(props);
         }
+        catch (COMException)
+        {
+        }
+        finally
+        {
+            Mirror.Free(props);
+        }
+
+        if (String.IsNullOrWhiteSpace(name))
+            name = "播放设备 " + id.Substring(id.Length - 7, 6);
     }
 
     public static Devices List()
@@ -111,64 +252,84 @@ class Device
         return (Policy)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("870af99c-171d-4f9e-af0d-e63df40c2bc9")));
     }
 
-    public static Device Current(int role)
+    public static string DefaultId(int role)
     {
-        Endpoint e;
-        List().Default(0, role, out e);
-        return new Device(e);
+        Devices list = List();
+        Endpoint ep = null;
+        try
+        {
+            string id;
+            list.Default(0, role, out ep);
+            ep.Id(out id);
+            return id;
+        }
+        finally
+        {
+            Mirror.Free(ep);
+            Mirror.Free(list);
+        }
     }
 
     public static List<Device> Find()
     {
-        Items it;
-        List().All(0, 1, out it);
-        int n;
-        it.Count(out n);
-        var result = new List<Device>();
-        for (int i = 0; i < n; i++)
+        Devices list = List();
+        Items it = null;
+        try
         {
-            Endpoint e;
-            it.Item(i, out e);
-            result.Add(new Device(e));
-        }
+            list.All(0, 1, out it);
+            int n;
+            it.Count(out n);
+            var result = new List<Device>();
+            for (int i = 0; i < n; i++)
+            {
+                Endpoint e = null;
+                try
+                {
+                    it.Item(i, out e);
+                    result.Add(new Device(e));
+                }
+                catch (COMException)
+                {
+                }
+                finally
+                {
+                    Mirror.Free(e);
+                }
+            }
 
-        return result;
+            return result;
+        }
+        finally
+        {
+            Mirror.Free(it);
+            Mirror.Free(list);
+        }
+    }
+
+    public object Activate(Guid g)
+    {
+        Devices list = List();
+        Endpoint ep = null;
+        try
+        {
+            object o;
+            list.Get(id, out ep);
+            ep.Activate(ref g, 23, IntPtr.Zero, out o);
+            return o;
+        }
+        finally
+        {
+            Mirror.Free(ep);
+            Mirror.Free(list);
+        }
     }
 
     public Client Open()
     {
-        Endpoint e;
-        List().Get(id, out e);
-        object o;
-        Guid g = typeof(Client).GUID;
-        e.Activate(ref g, 23, IntPtr.Zero, out o);
-        return (Client)o;
+        return (Client)Activate(typeof(Client).GUID);
     }
 
-    public static string[] roles = new string[3];
-    public bool Primary
-    {
-        get
-        {
-            return id == roles[0];
-        }
-    }
 
-    public bool Alternate
-    {
-        get
-        {
-            return id == roles[2];
-        }
-    }
-
-    public bool Secondary
-    {
-        get
-        {
-            return id == roles[1];
-        }
-    }
 }
 
 [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -193,55 +354,145 @@ interface Level
     void HW(out uint flags);
 }
 
-sealed class SecondaryVolume : IDisposable
+sealed class Preferences
 {
-    Level endpoint;
-    public static readonly string PathName = System.IO.Path.Combine(Application.StartupPath, "AudioSwitch.volume");
-    public static int ReadSaved()
+    readonly string path = Path.Combine(Application.StartupPath, "AudioSwitch.settings");
+    public string a, b, alternate, priority;
+    public void SetOptions(string alt, string direct)
     {
+        alternate = alt;
+        priority = direct;
+        dirty = true;
+        Save();
+    }
+
+    void ImportLegacy()
+    {
+        var devices = Path.Combine(Application.StartupPath, "AudioSwitch.devices");
+        if (!File.Exists(devices)) return;
+        string[] ids = File.ReadAllLines(devices);
+        if (ids.Length != 3 || ids[0] == "" || ids[1] == "" || ids.Distinct().Count() != 3) return;
+        a = ids[0];
+        b = ids[1];
+        alternate = ids[2];
+        dirty = true;
         int n;
+        string volume = Path.Combine(Application.StartupPath, "AudioSwitch.volume");
+        if (File.Exists(volume) && int.TryParse(File.ReadAllText(volume), out n) && n >= 0 && n <= 100)
+            values[b] = n;
+    }
+    readonly Dictionary<string, int> values = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+    bool dirty;
+    public Preferences()
+    {
         try
         {
-            if (Int32.TryParse(System.IO.File.ReadAllText(PathName), out n) && n >= 0 && n <= 100)
-                return n;
+            if (!File.Exists(path))
+            {
+                ImportLegacy();
+                return;
+            }
+            var lines = File.ReadAllLines(path);
+            if (lines.Length < 3 || lines[0] != "DH3")
+                return;
+            a = lines[1];
+            b = lines[2];
+            for (int i = 3; i < lines.Length; i++)
+            {
+                var pair = lines[i].Split('|');
+                if (pair.Length == 2 && pair[0] == "alternate") { alternate = pair[1]; continue; }
+                if (pair.Length == 2 && pair[0] == "priority") { priority = pair[1]; continue; }
+                int n;
+                if (pair.Length == 2 && Int32.TryParse(pair[1], out n) && n >= 0 && n <= 100)
+                    values[pair[0]] = n;
+            }
         }
         catch
         {
         }
+    }
 
+    public int Cap(Device d)
+    {
+        int n;
+        if (values.TryGetValue(d.id, out n))
+            return n;
         return 25;
     }
 
-    public static void Save(int n)
+    public void Choose(Device first, Device second)
     {
-        if (n < 0 || n > 100)
-            throw new ArgumentOutOfRangeException();
-        string tmp = PathName + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
+        if (first == null || second == null || first.id == second.id)
+            return;
+        if (a != first.id || b != second.id)
         {
-            System.IO.File.WriteAllText(tmp, n.ToString());
-            if (System.IO.File.Exists(PathName))
-                System.IO.File.Replace(tmp, PathName, null);
-            else
-                System.IO.File.Move(tmp, PathName);
+            a = first.id;
+            b = second.id;
+            dirty = true;
         }
-        finally
-        {
-            if (System.IO.File.Exists(tmp))
-                System.IO.File.Delete(tmp);
-        }
+
+        Save();
     }
 
-    public SecondaryVolume(Device d)
+    public void Remember(Device d, int n)
     {
-        if (!d.Secondary)
-            throw new Exception("无法确认副耳机音频设备。");
-        Endpoint ep;
-        Device.List().Get(d.id, out ep);
-        Guid g = typeof(Level).GUID;
-        object o;
-        ep.Activate(ref g, 23, IntPtr.Zero, out o);
-        endpoint = (Level)o;
+        int prev;
+        if (!values.TryGetValue(d.id, out prev) || prev != n)
+        {
+            values[d.id] = n;
+            dirty = true;
+        }
+
+        Save();
+    }
+
+    public bool Failure { get; private set; }
+
+    public void Save()
+    {
+        if (!dirty)
+            return;
+        string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            var lines = new List<string>
+            {
+                "DH3",
+                a ?? "",
+                b ?? "",
+                "alternate|" + (alternate ?? ""),
+                "priority|" + (priority ?? "")
+            };
+            foreach (var item in values)
+                lines.Add(item.Key + "|" + item.Value);
+            File.WriteAllLines(temp, lines);
+            if (File.Exists(path))
+                File.Replace(temp, path, null);
+            else
+                File.Move(temp, path);
+            dirty = Failure = false;
+        }
+        catch
+        {
+            Failure = true;
+            try
+            {
+                if (File.Exists(temp))
+                    File.Delete(temp);
+            }
+            catch
+            {
+            }
+        }
+    }
+}
+
+sealed class Volume : IDisposable
+{
+    Level endpoint;
+    public Volume(Device d)
+    {
+        endpoint = (Level)d.Activate(typeof(Level).GUID);
     }
 
     public int Value
@@ -299,7 +550,13 @@ sealed class Fold
         r = new float[ch];
         recovery = 1f / (rate * .2f);
         if (mask == 0)
-            mask = ch == 2 ? 3 : ch == 8 ? 0x63f : ch == 6 ? 63 : 0;
+            mask = ch == 1 ? 4 : ch == 2 ? 3 : ch == 8 ? 0x63f : ch == 6 ? 63 : (1 << ch) - 1;
+        if (ch == 1)
+        {
+            l[0] = r[0] = 1;
+            return;
+        }
+
         int c = 0;
         for (int bit = 1; bit > 0 && c < ch; bit <<= 1)
         {
@@ -368,30 +625,24 @@ sealed class Fold
     }
 }
 
-class Mirror : IDisposable
+sealed class Mirror : IDisposable
 {
-    [DllImport("winmm.dll")]
-    static extern uint timeBeginPeriod(uint n);
-    [DllImport("winmm.dll")]
-    static extern uint timeEndPeriod(uint n);
     readonly Device src, dst;
     readonly Thread worker;
     readonly ManualResetEvent cancel = new ManualResetEvent(false);
-    public volatile bool ready, active;
+    readonly ManualResetEvent launch = new ManualResetEvent(false);
+    public volatile bool ready, running;
     public volatile string error;
-    public volatile int delay;
-    public int rate, frameBytes, capacity, channels;
-    public volatile bool running;
-    public long written;
+    public int rate, channels, outChannels;
+    public long written, received;
     public volatile int lastPacket;
     readonly bool test;
-    public Mirror(Device a, Device b, int ms, bool testing)
+    public Mirror(Device a, Device b, bool testing)
     {
-        if (a.id == b.id || !(a.Primary && b.Secondary || a.Secondary && b.Primary))
-            throw new Exception("无法识别两副耳机。");
+        if (a.id == b.id)
+            throw new Exception("请选择两个不同的播放设备。");
         src = a;
         dst = b;
-        delay = ms;
         test = testing;
         worker = new Thread(Run);
         worker.IsBackground = true;
@@ -400,11 +651,19 @@ class Mirror : IDisposable
         worker.Start();
     }
 
+    public void Start()
+    {
+        launch.Set();
+    }
+
     public void Dispose()
     {
         cancel.Set();
-        if (worker.Join(1500))
+        if (worker.Join(1800))
+        {
             cancel.Dispose();
+            launch.Dispose();
+        }
     }
 
     public static T Service<T>(Client c)
@@ -417,7 +676,7 @@ class Mirror : IDisposable
 
     public static void Free(object o)
     {
-        if (o != null)
+        if (o != null && Marshal.IsComObject(o))
             Marshal.ReleaseComObject(o);
     }
 
@@ -439,354 +698,194 @@ class Mirror : IDisposable
         Capture input = null;
         Render output = null;
         IntPtr fmt = IntPtr.Zero, other = IntPtr.Zero;
-        bool clock = false;
-        try
+        using (var signal = new AutoResetEvent(false))
         {
-            a = src.Open();
-            b = dst.Open();
-            a.Format(out fmt);
-            rate = Marshal.ReadInt32(fmt, 4);
-            frameBytes = Marshal.ReadInt16(fmt, 12);
-            b.Format(out other);
-            channels = Marshal.ReadInt16(fmt, 2);
-            bool ext = (ushort)Marshal.ReadInt16(fmt, 0) == 0xfffe;
-            int mask = ext ? Marshal.ReadInt32(fmt, 20) : 0;
-            if ((src.Secondary ? channels : Marshal.ReadInt16(other, 2)) != 2)
-                throw new Exception("副耳机不在立体声模式，请退出使用蓝牙麦克风的程序。");
-            if ((ext ? Marshal.ReadInt32(fmt, 24) : Marshal.ReadInt16(fmt, 0)) != 3 || frameBytes != 4 * channels)
-                throw new Exception("需要 Windows 浮点混音格式。");
-            var fold = new Fold(channels, mask, rate);
-            a.Init(0, 0x20000, 1500000, 0, fmt, IntPtr.Zero);
-            // The capture client owns its copy of the original format. Render two float channels.
-            Marshal.WriteInt16(fmt, 2, 2);
-            Marshal.WriteInt32(fmt, 8, rate * 8);
-            Marshal.WriteInt16(fmt, 12, 8);
-            if (ext)
-                Marshal.WriteInt32(fmt, 20, 3);
-            b.Init(0, 0x88000000, src.Primary ? 1500000 : 5500000, 0, fmt, IntPtr.Zero);
-            input = Service<Capture>(a);
-            output = Service<Render>(b);
-            b.Size(out capacity);
-            float[] original = new float[channels * rate], buf = new float[2 * rate];
-            // Start the destination with silence so Bluetooth volume negotiation precedes copying.
-            IntPtr pre;
-            int warm = Math.Min(capacity, rate / 20);
-            output.Get(warm, out pre);
-            output.Release(warm, 2);
-            b.Start();
-            ready = true;
-            while (!active)
-                if (cancel.WaitOne(10))
-                    return;
-            clock = timeBeginPeriod(1) == 0;
-            a.Start();
-            running = true;
-            int priorDelay = -1;
-            while (!cancel.WaitOne(4))
+            try
             {
+                a = src.Open();
+                b = dst.Open();
+                a.Format(out fmt);
+                b.Format(out other);
+                rate = Marshal.ReadInt32(fmt, 4);
+                channels = Marshal.ReadInt16(fmt, 2);
+                int frameBytes = Marshal.ReadInt16(fmt, 12);
+                int bCh = Marshal.ReadInt16(other, 2);
+                outChannels = Math.Min(bCh, 2);
+                bool ext = (ushort)Marshal.ReadInt16(fmt, 0) == 0xfffe;
+                int mask = ext ? Marshal.ReadInt32(fmt, 20) : 0;
+                if (rate < 8000 || rate > 768000 || channels < 1 || channels > 32 || outChannels < 1 || (ext ? Marshal.ReadInt32(fmt, 24) : Marshal.ReadInt16(fmt, 0)) != 3 || frameBytes != 4 * channels)
+                    throw new Exception("主设备未提供支持的 Windows 浮点混音格式。");
+                var fold = new Fold(channels, mask, rate);
+                // Event-driven WASAPI loopback. The primary path is left to Windows.
+                a.Init(0, 0x60000, 1000000, 0, fmt, IntPtr.Zero);
+                a.Event(signal.SafeWaitHandle.DangerousGetHandle());
+                Marshal.WriteInt16(fmt, 2, (short)outChannels);
+                Marshal.WriteInt32(fmt, 8, rate * 4 * outChannels);
+                Marshal.WriteInt16(fmt, 12, (short)(4 * outChannels));
+                if (ext)
+                    Marshal.WriteInt32(fmt, 20, outChannels == 1 ? 4 : 3);
+                b.Init(0, 0x88000000, 1000000, 0, fmt, IntPtr.Zero);
+                input = Service<Capture>(a);
+                output = Service<Render>(b);
+                int capacity;
+                b.Size(out capacity);
+                int maxFrames;
+                a.Size(out maxFrames);
+                float[] original = new float[channels * maxFrames], buf = new float[2 * maxFrames];
+                // No audio is forwarded before the UI verifies the secondary volume.
+                b.Start();
+                a.Start();
+                ready = true;
+                if (WaitHandle.WaitAny(new WaitHandle[] { cancel, launch }) == 0)
+                    return;
                 int n;
-                input.Next(out n);
-                while (n > 0 && !cancel.WaitOne(0))
+                for (int k = 0; k < 64; k++)
                 {
-                    IntPtr p;
+                    input.Next(out n);
+                    if (n == 0)
+                        break;
+                    IntPtr old;
                     int flags;
-                    input.Get(out p, out n, out flags, IntPtr.Zero, IntPtr.Zero);
-                    bool silence = (flags & 2) != 0 || test;
-                    try
-                    {
-                        if (!silence)
-                            Marshal.Copy(p, original, 0, n * channels);
-                    }
-                    finally
-                    {
-                        input.Release(n);
-                    }
+                    input.Get(out old, out n, out flags, IntPtr.Zero, IntPtr.Zero);
+                    input.Release(n);
+                }
 
-                    if (!silence)
-                        fold.Mix(original, buf, n);
-                    int pad;
-                    b.Padding(out pad);
-                    int ms = delay;
-                    int target = Math.Min((ms + 25) * rate / 1000, capacity - n);
-                    if (priorDelay != ms || pad == 0 || pad < target - rate / 25)
+                running = true;
+                var wake = new WaitHandle[]
+                {
+                    cancel,
+                    signal
+                };
+                while (WaitHandle.WaitAny(wake, 200) != 0)
+                {
+                    input.Next(out n);
+                    while (n > 0 && !cancel.WaitOne(0))
                     {
-                        int add = Math.Min(target - pad, capacity - pad - n);
-                        if (add > 0)
+                        IntPtr p;
+                        int flags;
+                        input.Get(out p, out n, out flags, IntPtr.Zero, IntPtr.Zero);
+                        bool silent = (flags & 2) != 0 || test;
+                        try
                         {
-                            output.Get(add, out p);
-                            output.Release(add, 2);
-                            pad += add;
+                            if (!silent)
+                                Marshal.Copy(p, original, 0, n * channels);
+                        }
+                        finally
+                        {
+                            input.Release(n);
                         }
 
-                        priorDelay = ms;
-                    }
+                        Interlocked.Add(ref received, n);
+                        if (!silent)
+                        {
+                            fold.Mix(original, buf, n);
+                            if (outChannels == 1)
+                                for (int i = 0; i < n; i++)
+                                    buf[i] = (buf[2 * i] + buf[2 * i + 1]) * .5f;
+                        }
 
-                    if (pad + n <= capacity && pad <= target + rate / 22)
-                    {
-                        output.Get(n, out p);
-                        if (!silence)
-                            Marshal.Copy(buf, 0, p, n * 2);
-                        output.Release(n, silence ? 2 : 0);
-                        Interlocked.Add(ref written, n);
-                        lastPacket = Environment.TickCount;
-                    }
+                        int offset = 0, stall = 0;
+                        while (offset < n)
+                        {
+                            int pad;
+                            b.Padding(out pad);
+                            int count = Math.Min(n - offset, capacity - pad);
+                            if (count <= 0)
+                            {
+                                if (cancel.WaitOne(2))
+                                    return;
+                                if (++stall > 400)
+                                    throw new Exception("副设备没有消耗音频，请重新连接。");
+                                continue;
+                            }
 
-                    input.Next(out n);
+                            stall = 0;
+                            output.Get(count, out p);
+                            try
+                            {
+                                if (!silent)
+                                    Marshal.Copy(buf, offset * outChannels, p, count * outChannels);
+                            }
+                            finally
+                            {
+                                output.Release(count, silent ? 2 : 0);
+                            }
+
+                            offset += count;
+                            Interlocked.Add(ref written, count);
+                            lastPacket = Environment.TickCount;
+                        }
+
+                        input.Next(out n);
+                    }
                 }
             }
-        }
-        catch (Exception ex)
-        {
-            error = ex.Message + "  (0x" + ex.HResult.ToString("X8") + ")";
-        }
-        finally
-        {
-            Stop(a);
-            Stop(b);
-            Free(input);
-            Free(output);
-            Free(a);
-            Free(b);
-            if (fmt != IntPtr.Zero)
-                Marshal.FreeCoTaskMem(fmt);
-            if (other != IntPtr.Zero)
-                Marshal.FreeCoTaskMem(other);
-            if (clock)
-                timeEndPeriod(1);
+            catch (Exception ex)
+            {
+                error = ex.Message + "  (0x" + ex.HResult.ToString("X8") + ")";
+            }
+            finally
+            {
+                running = false;
+                Stop(a);
+                Stop(b);
+                Free(input);
+                Free(output);
+                Free(a);
+                Free(b);
+                if (fmt != IntPtr.Zero)
+                    Marshal.FreeCoTaskMem(fmt);
+                if (other != IntPtr.Zero)
+                    Marshal.FreeCoTaskMem(other);
+            }
         }
     }
 }
 
-class AudioPanel : Form
+sealed class OutputRoute
 {
-    [DllImport("user32.dll")]
-    static extern bool SetProcessDPIAware();
-    [DllImport("user32.dll")]
-    static extern bool ShowWindow(IntPtr h, int mode);
-    [DllImport("user32.dll")]
-    static extern bool SetForegroundWindow(IntPtr h);
-    readonly Color navy = Color.FromArgb(28, 44, 65), teal = Color.FromArgb(0, 105, 100), muted = Color.FromArgb(73, 92, 112);
-    Button dual, primary, alternate, setup;
-    static readonly string config = Path.Combine(Application.StartupPath, "AudioSwitch.devices");
-    bool Configure()
+    public readonly Device main, copy;
+    public OutputRoute(Device a, Device b, string priority)
     {
-        try
-        {
-            var devices = Device.Find();
-            using (var dialog = new Form
-            {
-                Text = "选择输出设备",
-                StartPosition = FormStartPosition.CenterParent,
-                FormBorderStyle = FormBorderStyle.FixedDialog,
-                ClientSize = new Size(500, 245),
-                MaximizeBox = false,
-                MinimizeBox = false,
-                Font = Font,
-                AutoScaleMode = AutoScaleMode.None
-            }
-
-            )
-            {
-                var choices = new ComboBox[3];
-                string[] labels =
-                {
-                    "主耳机",
-                    "副耳机",
-                    "备用输出"
-                };
-                for (int i = 0; i < 3; i++)
-                {
-                    var box = choices[i] = new ComboBox
-                    {
-                        DropDownStyle = ComboBoxStyle.DropDownList,
-                        Location = new Point(112, 20 + 52 * i),
-                        Width = 366,
-                        AccessibleName = labels[i]
-                    };
-                    box.Items.Add(i == 2 ? "不使用" : "请选择设备");
-                    box.SelectedIndex = 0;
-                    foreach (var d in devices)
-                    {
-                        int index = box.Items.Add(d);
-                        if (d.id == Device.roles[i])
-                            box.SelectedIndex = index;
-                    }
-
-                    dialog.Controls.Add(new Label { Text = labels[i], Bounds = new Rectangle(18, 21 + 52 * i, 90, 26) });
-                    dialog.Controls.Add(box);
-                }
-
-                dialog.Controls.Add(new Label { Text = "副耳机请选择立体声播放设备，避免使用免提通话模式。", Bounds = new Rectangle(18, 162, 465, 29) });
-                var ok = new Button
-                {
-                    Text = "保存",
-                    Bounds = new Rectangle(368, 199, 110, 33)
-                };
-                dialog.Controls.Add(ok);
-                dialog.AcceptButton = ok;
-                ok.Click += delegate
-                {
-                    var ids = choices.Select(box => box.SelectedItem is Device ? ((Device)box.SelectedItem).id : "").ToArray();
-                    if (ids[0] == "" || ids[1] == "" || ids.Distinct().Count() != 3)
-                    {
-                        MessageBox.Show(dialog, "请为两副耳机选择不同的输出，备用输出可以留空。");
-                        return;
-                    }
-
-                    try
-                    {
-                        if (Device.roles[1] != ids[1])
-                        {
-                            SecondaryVolume.Save(25);
-                            saved = 25;
-                            DisplayLevel(saved);
-                        }
-
-                        File.WriteAllLines(config, ids);
-                        Device.roles = ids;
-                        message = "";
-                        dialog.DialogResult = DialogResult.OK;
-                    }
-                    catch
-                    {
-                        MessageBox.Show(dialog, "无法保存设置，请将程序放在可写目录中。");
-                    }
-                };
-                using (var g = CreateGraphics())
-                {
-                    float scale = g.DpiX / 96f;
-                    dialog.Scale(new SizeF(scale, scale));
-                }
-
-                return dialog.ShowDialog(this) == DialogResult.OK;
-            }
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show(this, ex.Message);
-            return false;
-        }
+        if (a == null || b == null || a.id == b.id)
+            throw new InvalidOperationException("请选择两个不同的已连接设备。");
+        bool preferB = b.id == priority;
+        main = preferB ? b : a;
+        copy = preferB ? a : b;
     }
+}
 
-    Label title, status, info, delta;
-    TrackBar slide, lag;
-    CheckBox sync;
-    Label lagText;
-    SecondaryVolume volume;
-    int saved = SecondaryVolume.ReadSaved(), cap, good;
-    bool moving, updating, saveFailed;
-    void DisplayLevel(int n)
+static class Defaults
+{
+    public static string[] Read()
     {
-        updating = true;
-        slide.Value = n;
-        updating = false;
-        delta.Text = n + "%" + (volume != null && volume.Muted ? "  ·  静音" : "");
-    }
-
-    void Remember(int n)
-    {
-        if (n == saved && !saveFailed)
-            return;
-        try
+        return new[]
         {
-            SecondaryVolume.Save(n);
-            saved = n;
-            saveFailed = false;
-        }
-        catch
-        {
-            saveFailed = true;
-        }
-    }
-
-    void Observe()
-    {
-        if (volume == null || !playing || moving)
-            return;
-        int actual = volume.Value;
-        DisplayLevel(actual);
-        Remember(actual);
-    }
-
-    void ChangeLevel()
-    {
-        if (updating || volume == null || !playing)
-            return;
-        try
-        {
-            volume.Value = slide.Value;
-            delta.Text = slide.Value + "%";
-            Remember(slide.Value);
-        }
-        catch (Exception ex)
-        {
-            EndMirror();
-            message = ex.Message;
-            RefreshState();
-        }
-    }
-
-    void Delay()
-    {
-        int ms = lag.Value * 10;
-        lagText.Text = "主耳机额外延迟    " + ms + " ms";
-        if (mirror != null && sync.Checked)
-            mirror.delay = ms;
-    }
-
-    Mirror mirror;
-    Device source, dest;
-    string message = "";
-    bool playing = false;
-    int ticks = 0;
-    System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
-    static Device Match(Func<Device, bool> f, string label)
-    {
-        var a = Device.Find().Where(f).ToList();
-        if (a.Count == 0)
-            throw new Exception("未连接" + label + "，请检查连接后重试。");
-        if (a.Count > 1)
-            throw new Exception("检测到多个" + label + "，请只保留一台连接。");
-        return a[0];
-    }
-
-    static void SelectOutput(Device d)
-    {
-        var old = new[]
-        {
-            Device.Current(0),
-            Device.Current(1)
+            Device.DefaultId(0),
+            Device.DefaultId(1)
         };
-        if (old.All(o => o.id == d.id))
+    }
+
+    public static void Restore(string[] old, string ifCurrent)
+    {
+        if (old == null)
             return;
-        var p = Device.Switch();
+        Policy p = null;
         try
         {
-            for (int i = 0; i < 2; i++)
-                if (Device.Current(i).id != d.id)
-                    p.SetDefaultEndpoint(d.id, i);
-            for (int i = 0; i < 10; i++)
-            {
-                if (Device.Current(0).id == d.id && Device.Current(1).id == d.id)
-                    return;
-                Thread.Sleep(35);
-            }
-
-            throw new Exception("系统没有切换输出，请按 Win + Ctrl + V 手动选择。");
-        }
-        catch
-        {
+            p = Device.Switch();
             for (int i = 0; i < 2; i++)
                 try
                 {
-                    if (Device.Current(i).id == d.id && old[i].id != d.id)
-                        p.SetDefaultEndpoint(old[i].id, i);
+                    if (old[i] != ifCurrent && Device.DefaultId(i) == ifCurrent)
+                        p.SetDefaultEndpoint(old[i], i);
                 }
                 catch
                 {
                 }
-
-            throw;
+        }
+        catch
+        {
         }
         finally
         {
@@ -794,166 +893,260 @@ class AudioPanel : Form
         }
     }
 
-    Label TextAt(string t, int x, int y, int w, int h, float size, bool bold)
+    public static string[] Set(Device d)
+    {
+        var old = Read();
+        if (old.All(id => id == d.id))
+            return old;
+        var p = Device.Switch();
+        try
+        {
+            for (int i = 0; i < 2; i++)
+                if (Device.DefaultId(i) != d.id)
+                    p.SetDefaultEndpoint(d.id, i);
+            for (int i = 0; i < 12; i++)
+            {
+                if (Read().All(id => id == d.id))
+                    return old;
+                Thread.Sleep(25);
+            }
+
+            throw new Exception("切换失败，请按 Win + Ctrl + V 选择直出设备。");
+        }
+        catch
+        {
+            Restore(old, d.id);
+            throw;
+        }
+        finally
+        {
+            Mirror.Free(p);
+        }
+    }
+}
+
+partial class AudioPanel : Form
+{
+    [DllImport("user32.dll")]
+    static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")]
+    static extern bool ShowWindow(IntPtr h, int mode);
+    [DllImport("user32.dll")]
+    static extern bool SetForegroundWindow(IntPtr h);
+    readonly Color ink = Color.FromArgb(20, 44, 61), accent = Color.FromArgb(0, 103, 100), muted = Color.FromArgb(68, 91, 107), light = Color.FromArgb(234, 242, 245);
+    readonly Preferences prefs = new Preferences();
+    readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+    readonly Stopwatch meter = new Stopwatch();
+    readonly ToolTip tips = new ToolTip();
+    readonly ComboBox[] pick = new ComboBox[2];
+    readonly Label[] tags = new Label[2], fmt = new Label[2], flow = new Label[2];
+    Label title, status, copyTitle, percent, note, traffic;
+    TrackBar volume;
+    Button dual, only, optic, refresh;
+    List<Device> all = new List<Device>();
+    string[] wanted = new string[2];
+    string fingerprint, notice = "", previousStatus = "";
+    string[] restore;
+    OutputRoute route;
+    Volume level;
+    Mirror mirror;
+    bool drawing, sliding, busy, playing;
+    int cap, checks, ticks, polls;
+    long priorFrames;
+    public static bool TestSilence;
+    Label LabelAt(string t, int x, int y, int w, int h, float size, bool bold = false)
     {
         var l = new Label
         {
             Text = t,
-            Location = new Point(x, y),
-            Size = new Size(w, h),
+            Bounds = new Rectangle(x, y, w, h),
+            AutoEllipsis = true,
+            UseMnemonic = false,
+            TextAlign = ContentAlignment.MiddleLeft,
             Font = new Font("Microsoft YaHei UI", size, bold ? FontStyle.Bold : FontStyle.Regular),
-            ForeColor = bold ? navy : muted,
-            TextAlign = ContentAlignment.MiddleLeft
+            ForeColor = bold ? ink : muted
         };
         Controls.Add(l);
         return l;
     }
 
-    Button Mode(string t, int x, int w, bool primary, Action click)
+    Button ActionAt(string text, int x, int y, int w, int h, bool main, Action fn)
     {
         var b = new Button
         {
-            Text = t,
-            Location = new Point(x, 105),
-            Size = new Size(w, 50),
-            BackColor = primary ? teal : Color.FromArgb(231, 239, 245),
-            ForeColor = primary ? Color.White : navy,
+            Text = text,
+            Bounds = new Rectangle(x, y, w, h),
             FlatStyle = FlatStyle.Flat,
+            BackColor = main ? accent : light,
+            ForeColor = main ? Color.White : ink,
             Cursor = Cursors.Hand,
             Font = new Font("Microsoft YaHei UI", 10, FontStyle.Bold)
         };
         b.FlatAppearance.BorderSize = 0;
         b.Click += delegate
         {
-            click();
+            fn();
         };
         Controls.Add(b);
         return b;
     }
 
+    Button options;
+    void EditOptions()
+    {
+        if (mirror != null) return;
+        Reload(true);
+        using (var dialog = new Form
+        {
+            Text = "输出设置",
+            Font = Font, FormBorderStyle = FormBorderStyle.FixedDialog, AutoScaleMode = AutoScaleMode.None,
+            ClientSize = new Size(515, 241), StartPosition = FormStartPosition.CenterParent,
+            MaximizeBox = false, MinimizeBox = false
+        })
+        {
+            string[] captions = { "优先直出设备", "备用输出" };
+            string[] ids = { prefs.priority, prefs.alternate };
+            var boxes = new ComboBox[2];
+            for (int i = 0; i < boxes.Length; i++)
+            {
+                int y = 20 + i * 65;
+                dialog.Controls.Add(new Label { Text = captions[i], Bounds = new Rectangle(16, y + 3, 108, 27) });
+                var box = boxes[i] = new ComboBox
+                {
+                    AccessibleName = captions[i], DropDownStyle = ComboBoxStyle.DropDownList,
+                    Bounds = new Rectangle(128, y, 367, 32)
+                };
+                box.Items.Add(i == 0 ? "默认由 A 直出" : "不使用");
+                box.SelectedIndex = 0;
+                foreach (var item in all)
+                {
+                    int pos = box.Items.Add(item);
+                    if (item.id == ids[i]) box.SelectedIndex = pos;
+                }
+                if (box.SelectedIndex == 0 && !String.IsNullOrEmpty(ids[i]))
+                    box.SelectedIndex = box.Items.Add("已离线（保留原选择）");
+                dialog.Controls.Add(box);
+            }
+            dialog.Controls.Add(new Label { Text = "优先设备选在 B 时也会直接播放。备用输出可用于一键切回音箱。", Bounds = new Rectangle(16, 137, 480, 48) });
+            var save = new Button { Text = "保存", Bounds = new Rectangle(385, 187, 110, 36), DialogResult = DialogResult.OK };
+            dialog.Controls.Add(save);
+            dialog.AcceptButton = save;
+            using (var g = CreateGraphics()) dialog.Scale(new SizeF(g.DpiX / 96f, g.DpiY / 96f));
+            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            for (int i = 0; i < boxes.Length; i++)
+            {
+                Device picked = boxes[i].SelectedItem as Device;
+                if (picked != null) ids[i] = picked.id;
+                else if (boxes[i].SelectedIndex == 0) ids[i] = "";
+            }
+            prefs.SetOptions(ids[1], ids[0]);
+            notice = "";
+            PaintState();
+        }
+    }
+
     AudioPanel(bool quick)
     {
         AutoScaleMode = AutoScaleMode.None;
-        Text = "双耳机输出  ·  Audio Switch 2";
         Font = new Font("Microsoft YaHei UI", 9);
+        Text = "双耳机  ·  Audio Switch 3";
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
-        BackColor = Color.White;
-        StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(500, 394);
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-        title = TextAt("选择播放设备", 22, 13, 338, 40, 14, true);
-        setup = new Button
+        BackColor = Color.White;
+        DoubleBuffered = true;
+        StartPosition = FormStartPosition.CenterScreen;
+        ClientSize = new Size(554, 544);
+        title = LabelAt("双耳机输出", 22, 13, 278, 38, 16, true);
+        status = LabelAt("", 23, 53, 512, 29, 9.4f);
+        options = ActionAt("输出设置", 310, 19, 105, 33, false, EditOptions);
+        refresh = ActionAt("刷新设备", 425, 19, 105, 33, false, delegate
         {
-            Text = "设备设置",
-            Bounds = new Rectangle(363, 15, 112, 34),
-            FlatStyle = FlatStyle.Flat,
-            ForeColor = teal
-        };
-        setup.Click += delegate
+            Reload(true);
+        });
+        for (int i = 0; i < 2; i++)
         {
-            Configure();
-            RefreshState();
-        };
-        Controls.Add(setup);
-        try
-        {
-            var ids = File.ReadAllLines(config);
-            if (ids.Length == 3 && ids[0] != "" && ids[1] != "" && ids.Distinct().Count() == 3)
-                Device.roles = ids;
-        }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
+            int y = 94 + i * 104;
+            int which = i;
+            tags[i] = LabelAt((i == 0 ? "A" : "B"), 24, y, 43, 36, 13, true);
+            tags[i].BackColor = light;
+            tags[i].ForeColor = accent;
+            tags[i].TextAlign = ContentAlignment.MiddleCenter;
+            var box = pick[i] = new ComboBox
+            {
+                Bounds = new Rectangle(78, y + 5, 452, 32),
+                Font = new Font("Microsoft YaHei UI", 11),
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                AccessibleName = "设备 " + tags[i].Text,
+                MaxDropDownItems = 10,
+                IntegralHeight = true
+            };
+            box.SelectionChangeCommitted += delegate
+            {
+                Picked(which);
+            };
+            Controls.Add(box);
+            flow[i] = LabelAt("", 21, y + 40, 52, 28, 9.2f, true);
+            flow[i].TextAlign = ContentAlignment.MiddleCenter;
+            fmt[i] = LabelAt("", 76, y + 40, 456, 28, 9.6f);
         }
 
-        status = TextAt("", 23, 53, 459, 44, 9.5f, false);
-        alternate = Mode("备用输出", 24, 134, false, delegate
+        traffic = LabelAt("", 23, 280, 512, 26, 9.3f);
+        var separator = LabelAt("", 24, 315, 506, 1, 8);
+        separator.BackColor = light;
+        copyTitle = LabelAt("副设备音量", 23, 327, 353, 31, 10.3f, true);
+        percent = LabelAt("", 384, 327, 146, 31, 10.5f, true);
+        percent.ForeColor = accent;
+        percent.TextAlign = ContentAlignment.MiddleRight;
+        volume = new TrackBar
         {
-            Single(false);
-        });
-        primary = Mode("仅主耳机", 168, 134, false, delegate
-        {
-            Single(true);
-        });
-        dual = Mode("双耳机", 312, 164, true, StartDual);
-        TextAt("副耳机音量", 23, 171, 220, 28, 10, true);
-        delta = TextAt("", 290, 171, 186, 28, 10, true);
-        delta.TextAlign = ContentAlignment.MiddleRight;
-        delta.ForeColor = teal;
-        slide = new TrackBar
-        {
-            Location = new Point(15, 204),
-            Width = 470,
-            Minimum = 0,
+            Location = new Point(14, 363),
+            Width = 527,
             Maximum = 100,
             SmallChange = 1,
             LargeChange = 5,
             TickFrequency = 10,
-            Value = saved,
             BackColor = Color.White,
             Enabled = false,
-            AccessibleName = "副耳机音量"
+            AccessibleName = "副设备音量"
         };
-        Controls.Add(slide);
-        slide.ValueChanged += delegate
+        Controls.Add(volume);
+        volume.Scroll += delegate
         {
             ChangeLevel();
         };
-        DisplayLevel(saved);
-        slide.MouseDown += delegate
+        volume.MouseDown += delegate
         {
-            moving = true;
+            sliding = true;
         };
-        slide.MouseCaptureChanged += delegate
+        volume.MouseCaptureChanged += delegate
         {
-            moving = false;
+            sliding = false;
         };
-        slide.MouseUp += delegate
+        volume.MouseUp += delegate
         {
-            moving = false;
+            sliding = false;
         };
-        TextAt("启动时只调低音量。双耳机使用中会记住副耳机的音量。", 23, 246, 455, 26, 9, false);
-        sync = new CheckBox
+        note = LabelAt("", 23, 407, 510, 52, 9.2f);
+        optic = ActionAt("备用输出", 24, 472, 132, 46, false, delegate
         {
-            Text = "同步优先（副耳机直出，可延迟主耳机）",
-            Location = new Point(26, 282),
-            Size = new Size(450, 29),
-            ForeColor = navy,
-            AutoSize = false
-        };
-        Controls.Add(sync);
-        lagText = TextAt("", 23, 315, 430, 24, 9, true);
-        lag = new TrackBar
+            Single(true);
+        });
+        only = ActionAt("仅主设备", 166, 472, 160, 46, false, delegate
         {
-            Location = new Point(15, 342),
-            Width = 470,
-            Minimum = 0,
-            Maximum = 30,
-            TickFrequency = 5,
-            LargeChange = 5,
-            BackColor = Color.White,
-            AccessibleName = "主耳机额外延迟"
-        };
-        Controls.Add(lag);
-        lag.ValueChanged += delegate
+            Single(false);
+        });
+        dual = ActionAt("开启双耳机", 336, 472, 194, 46, true, delegate
         {
-            Delay();
-        };
-        Delay();
-        lag.Visible = lagText.Visible = false;
-        info = TextAt("", 23, 319, 455, 64, 9, false);
-        sync.CheckedChanged += delegate
-        {
-            lag.Visible = lagText.Visible = sync.Checked;
-            int gap = (int)Math.Round(76.0 * ClientSize.Width / 500);
-            int change = sync.Checked ? gap : -gap;
-            ClientSize = new Size(ClientSize.Width, ClientSize.Height + change);
-            info.Top += change;
-            RefreshState();
-        };
+            if (mirror != null)
+            {
+                End(false);
+                notice = "已停止转播，可以重新选择 A 和 B。";
+                Reload(true);
+            }
+            else
+                Begin();
+        });
         using (var g = CreateGraphics())
         {
             float scale = g.DpiX / 96f;
@@ -964,181 +1157,373 @@ class AudioPanel : Form
         timer.Interval = 250;
         timer.Tick += delegate
         {
-            RefreshState();
+            UpdateState();
         };
-        timer.Start();
+        wanted[0] = prefs.a;
+        wanted[1] = prefs.b;
         Shown += delegate
         {
-            RefreshState();
-            if (String.IsNullOrEmpty(Device.roles[0]) && !Configure())
-                return;
-            RefreshState();
-            if (quick)
-                StartDual();
+            Reload(true);
+            if (quick && dual.Enabled && Choice(0) != null && Choice(1) != null && Choice(0).id == prefs.a && Choice(1).id == prefs.b)
+                Begin();
+            timer.Start();
         };
         FormClosing += delegate
         {
             timer.Stop();
-            bool goPrimary = playing && sync.Checked;
-            EndMirror();
-            if (goPrimary)
-                try
-                {
-                    if (Device.Current(0).id == source.id && Device.Current(1).id == source.id)
-                        SelectOutput(Match(x => x.Primary, "主耳机"));
-                }
-                catch
-                {
-                    MessageBox.Show(this, "已停止转播。无法切回主耳机，请按 Win + Ctrl + V 选择输出。", "双耳机输出");
-                }
+            End(!playing);
+            prefs.Save();
+        };
+        FormClosed += delegate
+        {
+            timer.Dispose();
+            tips.Dispose();
         };
     }
 
-    void EndMirror()
+    Device Choice(int i)
     {
-        bool healthy = mirror != null && mirror.error == null;
+        return pick[i].SelectedItem as Device;
+    }
+
+    static string Signature(List<Device> dev)
+    {
+        return String.Join("\n", dev.Select(d => d.id + d.name + d.Caption));
+    }
+
+    void Reload(bool force)
+    {
+        if (drawing || busy || pick.Any(x => x.DroppedDown))
+            return;
+        drawing = true;
+        try
+        {
+            var list = Device.Find().OrderBy(d => d.Call ? 1 : 0).ThenBy(d => d.name).ToList();
+            string sig = Signature(list);
+            if (!force && sig == fingerprint)
+                return;
+            fingerprint = sig;
+            all = list;
+            for (int i = 0; i < 2; i++)
+            {
+                Device d = all.FirstOrDefault(x => x.id == wanted[i]);
+                var box = pick[i];
+                box.BeginUpdate();
+                try
+                {
+                    box.Items.Clear();
+                    box.Items.Add(String.IsNullOrEmpty(wanted[i]) ? "请选择播放设备" : "上次设备未连接，请重新选择");
+                    foreach (var item in all)
+                        box.Items.Add(item);
+                    box.SelectedIndex = d == null ? 0 : all.IndexOf(d) + 1;
+                }
+                finally
+                {
+                    box.EndUpdate();
+                }
+            }
+
+            if (mirror != null && (Choice(0) == null || Choice(1) == null))
+            {
+                End(!playing);
+                notice = "设备已断开。重新连接后再开启双耳机。";
+            }
+
+            PaintState();
+        }
+        catch (Exception ex)
+        {
+            notice = ex.Message;
+            note.Text = notice;
+        }
+        finally
+        {
+            drawing = false;
+        }
+    }
+
+    void Picked(int i)
+    {
+        if (drawing || mirror != null)
+            return;
+        notice = "";
+        var now = Choice(i);
+        var old = wanted[i];
+        wanted[i] = now == null ? null : now.id;
+        if (now != null && now.id == wanted[1 - i])
+        {
+            wanted[1 - i] = old;
+            var other = all.FirstOrDefault(d => d.id == old);
+            pick[1 - i].SelectedIndex = other == null ? 0 : all.IndexOf(other) + 1;
+        }
+
+        prefs.Choose(Choice(0), Choice(1));
+        PaintState();
+    }
+
+    void PaintState()
+    {
+        var a = Choice(0);
+        var b = Choice(1);
+        var sel = a != null && b != null && a.id != b.id ? new OutputRoute(a, b, prefs.priority) : null;
+        var primary = sel == null ? a : sel.main;
+        var secondary = sel == null ? null : sel.copy;
+        for (int i = 0; i < 2; i++)
+        {
+            var d = Choice(i);
+            bool main = d != null && d == primary;
+            tags[i].ForeColor = main ? Color.White : accent;
+            tags[i].BackColor = main ? accent : light;
+            flow[i].Text = d == null ? "" : main ? "直出" : "转播";
+            flow[i].ForeColor = main ? accent : muted;
+            fmt[i].Text = d == null ? "等待设备连接" : d.Caption;
+            tips.SetToolTip(pick[i], d == null ? "选择已连接的播放设备" : d.name);
+            tips.SetToolTip(fmt[i], "Windows 共享模式设备格式，码率按每秒字节数计算。");
+            pick[i].Enabled = mirror == null;
+        }
+
+        only.Text = primary == null ? "仅主设备" : "仅 " + (primary == a ? "A" : "B");
+        only.Enabled = primary != null;
+        optic.Enabled = all.Any(x => x.id == prefs.alternate);
+        options.Enabled = mirror == null;
+        dual.Enabled = sel != null || mirror != null;
+        dual.Text = mirror == null ? "开启双耳机" : playing ? "停止并更换设备" : "取消连接";
+        title.Text = mirror == null ? "双耳机输出" : playing ? "双耳机已开启" : "正在连接两副耳机";
+        copyTitle.Text = secondary == null ? "副设备音量" : (secondary == a ? "A" : "B") + "  ·  " + secondary.name;
+        volume.Enabled = playing;
+        if (mirror == null)
+        {
+            percent.Text = secondary == null ? "—" : "启动上限 " + prefs.Cap(secondary) + "%";
+            volume.Value = secondary == null ? 0 : prefs.Cap(secondary);
+            traffic.Text = "Windows 设备格式与标称码率   ·   无线链路码率未报告";
+        }
+        else if (!playing)
+            traffic.Text = "检查副设备音量，启动时只降低、不调高。";
+        if (prefs.Failure)
+            note.Text = "无法保存配置，请确认程序目录可写。";
+        else if (notice != "")
+            note.Text = notice;
+        else if (sel == null)
+            note.Text = "请分别选择两台已连接的设备。已保存的设备离线时不会自动改用音箱。";
+        else if (primary.Call || secondary.Call)
+            note.Text = "当前选择了免提通话通道，建议选择对应的立体声耳机。";
+        else if (playing)
+            note.Text = "最小化后继续播放。关闭窗口会停止转播，保留直出设备。";
+        else
+            note.Text = (primary == b ? "B 优先直出，A 接收音频副本。" : "A 直接播放，B 接收音频副本。") + "副设备按各自记录的音量启动，不会自动调高。";
+        ShowDefault();
+    }
+
+    void ShowDefault()
+    {
+        try
+        {
+            string id = Device.DefaultId(0);
+            Device active = all.FirstOrDefault(d => d.id == id);
+            string s = "当前输出   " + (active == null ? "系统默认设备" : active.name);
+            if (previousStatus != s)
+            {
+                status.Text = s;
+                previousStatus = s;
+            }
+        }
+        catch
+        {
+            status.Text = "当前没有默认输出设备";
+            previousStatus = "";
+        }
+    }
+
+    void DisplayVolume()
+    {
+        if (!playing || sliding || level == null)
+            return;
+        int current = level.Value;
+        volume.Value = current;
+        percent.Text = current + "%" + (level.Muted ? "  ·  静音" : "");
+        prefs.Remember(route.copy, current);
+        if (prefs.Failure)
+            note.Text = "音量已调整，设置文件写入失败。";
+    }
+
+    void ChangeLevel()
+    {
+        if (level == null || !playing)
+            return;
+        try
+        {
+            level.Value = volume.Value;
+            percent.Text = volume.Value + "%";
+            prefs.Remember(route.copy, volume.Value);
+        }
+        catch (Exception ex)
+        {
+            Fail(ex.Message);
+        }
+    }
+
+    void Single(bool optical)
+    {
+        try
+        {
+            Device d = optical ? all.Single(x => x.id == prefs.alternate) : (route != null ? route.main : (Choice(0) != null && Choice(1) != null && Choice(1).id == prefs.priority ? Choice(1) : Choice(0)));
+            if (d == null)
+                return;
+            Defaults.Set(d);
+            End(false);
+            Close();
+        }
+        catch (Exception ex)
+        {
+            notice = "切换失败  " + ex.Message;
+            PaintState();
+        }
+    }
+
+    void Begin()
+    {
+        if (mirror != null)
+            return;
+        try
+        {
+            Reload(true);
+            route = new OutputRoute(Choice(0), Choice(1), prefs.priority);
+            if (route.main.Call || route.copy.Call)
+                throw new Exception("请选择耳机的立体声输出，免提通道会影响播放。");
+            level = new Volume(route.copy);
+            cap = Math.Min(prefs.Cap(route.copy), level.Value);
+            checks = 0;
+            ticks = 0;
+            notice = "";
+            level.Guard(cap);
+            mirror = new Mirror(route.main, route.copy, TestSilence);
+            PaintState();
+        }
+        catch (Exception ex)
+        {
+            Fail(ex.Message);
+        }
+    }
+
+    void End(bool undo)
+    {
+        bool ok = mirror != null && mirror.error == null;
         if (mirror != null)
         {
             mirror.Dispose();
             mirror = null;
         }
 
-        if (volume != null)
+        if (level != null)
         {
             try
             {
-                if (healthy && playing && !moving)
-                    Remember(volume.Value);
+                if (ok && playing && !sliding)
+                    prefs.Remember(route.copy, level.Value);
             }
             catch
             {
             }
 
-            volume.Dispose();
-            volume = null;
+            level.Dispose();
+            level = null;
         }
 
-        playing = moving = false;
-        slide.Enabled = false;
-        setup.Enabled = sync.Enabled = true;
-        DisplayLevel(saved);
-        dual.BackColor = teal;
-        dual.Enabled = true;
-        dual.Text = "双耳机";
+        if (!TestSilence && undo && route != null && restore != null)
+            Defaults.Restore(restore, route.main.id);
+        restore = null;
+        route = null;
+        sliding = playing = false;
+        meter.Reset();
+        priorFrames = 0;
     }
 
-    void Single(bool isPrimary)
+    void Fail(string reason)
     {
-        try
-        {
-            var d = isPrimary ? Match(x => x.Primary, "主耳机") : Match(x => x.Alternate, "备用输出");
-            SelectOutput(d);
-            EndMirror();
-            Close();
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show(this, ex.Message, "切换失败");
-        }
+        End(!playing);
+        notice = "未能继续转播  ·  " + reason;
+        PaintState();
+        fingerprint = null;
     }
 
-    void StartDual()
+    void UpdateState()
     {
-        if (mirror != null)
+        if (busy || IsDisposed)
             return;
         try
         {
-            var secondary = Match(d => d.Secondary, "副耳机");
-            var mainOutput = Match(d => d.Primary, "主耳机");
-            source = sync.Checked ? secondary : mainOutput;
-            dest = sync.Checked ? mainOutput : secondary;
-            volume = new SecondaryVolume(secondary);
-            cap = Math.Min(saved, volume.Value);
-            volume.Guard(cap);
-            good = 0;
-            mirror = new Mirror(source, dest, sync.Checked ? lag.Value * 10 : 0, false);
-            ticks = 0;
-            message = "";
-            setup.Enabled = sync.Enabled = false;
-            dual.BackColor = Color.FromArgb(200, 238, 230);
-            dual.Enabled = false;
-            dual.Text = "连接中…";
-            RefreshState();
-        }
-        catch (Exception ex)
-        {
-            EndMirror();
-            message = ex.Message;
-            RefreshState();
-        }
-    }
-
-    void RefreshState()
-    {
-        try
-        {
-            alternate.Enabled = !String.IsNullOrEmpty(Device.roles[2]);
-            primary.Enabled = !String.IsNullOrEmpty(Device.roles[0]);
-            if (mirror == null)
-                dual.Enabled = primary.Enabled;
-            if (mirror != null)
+            if (++polls % 8 == 0)
             {
-                if (mirror.error != null)
-                    throw new Exception(mirror.error);
-                if (!playing && ++ticks > 40)
-                    throw new Exception("无法确认连接或副耳机音量，已停止。请重新连接耳机。");
-                if (!playing && mirror.ready)
-                {
-                    cap = Math.Min(cap, volume.Value);
-                    good = volume.Guard(cap) ? good + 1 : 0;
-                    if (good >= 3)
-                    {
-                        SelectOutput(source);
-                        if (!volume.Guard(cap))
-                            throw new Exception("副耳机音量超出上次设置，已停止转播。");
-                        mirror.active = true;
-                        playing = true;
-                        slide.Enabled = true;
-                        dual.Text = "双耳机已开";
-                    }
-                }
+                Reload(false);
+                ShowDefault();
+            }
 
-                if (playing && (Device.Current(0).id != source.id || Device.Current(1).id != source.id))
+            if (mirror == null)
+                return;
+            busy = true;
+            if (mirror.error != null)
+                throw new Exception(mirror.error);
+            if (!playing)
+            {
+                if (++ticks > 40)
+                    throw new Exception("音频启动超时，请检查耳机连接和音量。");
+                if (!mirror.ready)
+                    return;
+                if (restore == null)
                 {
-                    EndMirror();
-                    Close();
+                    cap = Math.Min(cap, level.Value);
+                    checks = level.Guard(cap) ? checks + 1 : 0;
+                    if (checks < 3)
+                        return;
+                    restore = TestSilence ? Defaults.Read() : Defaults.Set(route.main);
+                    if (!level.Guard(cap))
+                        throw new Exception("无法确认副设备音量。");
+                    mirror.Start();
                     return;
                 }
+
+                if (!mirror.running)
+                    return;
+                playing = true;
+                prefs.Choose(Choice(0), Choice(1));
+                meter.Restart();
+                priorFrames = Interlocked.Read(ref mirror.written);
+                PaintState();
+                traffic.Text = "转播已就绪   ·   无线编码及空口码率未报告";
             }
 
-            if (playing)
+            if (!TestSilence && polls % 2 == 0 && Defaults.Read().Any(id => id != route.main.id))
             {
-                bool signal = Interlocked.Read(ref mirror.written) > 0 && unchecked((uint)(Environment.TickCount - mirror.lastPacket)) < 1200;
-                title.Text = signal ? "双耳机  ·  正在转播" : "双耳机  ·  等待音频";
-                Observe();
-                status.Text = source.name + "  ·  直出" + Environment.NewLine + dest.name + "  ·  立体声";
-                info.Text = saveFailed ? "无法保存音量。请将程序放到可写目录。" : "最小化后继续播放。关闭窗口恢复仅主耳机。" + Environment.NewLine + (sync.Checked ? "同步优先已启用。主耳机声音偏早时，增加延迟。" : "主耳机直接播放，副耳机可能稍晚。");
+                End(false);
+                Close();
+                return;
             }
-            else
+
+            DisplayVolume();
+            long elapsed = meter.ElapsedMilliseconds;
+            if (elapsed >= 1000)
             {
-                title.Text = mirror == null ? "选择播放设备" : "正在连接两副耳机…";
-                status.Text = mirror == null ? "当前输出   " + Device.Current(0).name : "正在检查副耳机启动音量（不超过 " + cap + "%）";
-                info.Text = message != "" ? message : (sync.Checked ? "副耳机直接播放，主耳机接收立体声副本。" : "默认由主耳机 直接播放，副耳机接收立体声副本。") + Environment.NewLine + "需要调整同步方式时，请在开启双耳机前选择。";
+                long total = Interlocked.Read(ref mirror.written);
+                double k = (total - priorFrames) * 32.0 * mirror.outChannels / elapsed;
+                priorFrames = total;
+                meter.Restart();
+                traffic.Text = (k > 0 ? "软件转播 Float32  " + k.ToString("N0", CultureInfo.InvariantCulture) + " kb/s" : "等待音频数据") + "   ·   无线链路码率未报告";
             }
         }
         catch (Exception ex)
         {
-            EndMirror();
-            message = ex.Message;
-            title.Text = "转播已停止";
-            status.Text = "请检查 Windows 输出设备。";
-            info.Text = message;
+            Fail(ex.Message);
+        }
+        finally
+        {
+            busy = false;
         }
     }
 
     [STAThread]
     static void Main(string[] args)
     {
+        TestSilence = false;
         SetProcessDPIAware();
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
@@ -1163,7 +1548,7 @@ class AudioPanel : Form
             {
                 if (args.Contains("/check"))
                 {
-                    f.RefreshState();
+                    f.Reload(true);
                     if (f.status.Text.Length == 0)
                         Environment.ExitCode = 1;
                     return;
